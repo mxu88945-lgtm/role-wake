@@ -139,9 +139,10 @@ export function wakeScene({ now, history = [], state = {}, thought = '', memory 
   const lines = []
   lines.push(`你这会儿没在和${she}聊天，是你自己空下来想起${she}、看了眼手机。现在是 ${absTime(now, now)}（${partOfDay(p.hour)}，北京时间）。`)
   const lastUser = lastOf(history, item => item.role === 'user')
-  const lastUserAt = Math.max(Number(lastUser?.ts) || 0, 0) || Number(state.lastUserAt) || 0
+  // 有的 App（惟境长剧情）消息没有时间戳：退回 App 报的 lastUserAt，再退回最后一次同步（≈ 她最后说话）的时间
+  const lastUserAt = Number(lastUser?.ts) || Number(state.lastUserAt) || (lastUser ? Number(state.lastChatAt) || 0 : 0)
   if (lastUser) {
-    lines.push(`${she}最后一条消息是 ${absTime(lastUserAt || lastUser.ts, now)}${lastUserAt ? `（${elapsedText(lastUserAt, now)}）` : ''}，${she}说的是：「${clip(lastUser.text.replace(/\s+/g, ' '), 160)}」。从那之后${she}没再发消息。`)
+    lines.push(`${she}最后一条消息是${lastUserAt ? ` ${absTime(lastUserAt, now)}（${elapsedText(lastUserAt, now)}）` : ''}，${she}说的是：「${clip(lastUser.text.replace(/\s+/g, ' '), 160)}」。从那之后${she}没再发消息。`)
   } else if (state.lastChatAt) {
     lines.push(`你们上次聊天是 ${absTime(state.lastChatAt, now)}（${elapsedText(state.lastChatAt, now)}）。`)
   }

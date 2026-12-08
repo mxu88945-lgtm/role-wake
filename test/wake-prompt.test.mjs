@@ -79,6 +79,13 @@ test('上次主动发的消息：带〔·你主动发的〕标记，背景里说
   assert.ok(m3[m3.length - 1].content.includes('她后来回过你了'))
 })
 
+test('历史没有时间戳（惟境长剧情）：按最后一次同步时间算她上一条', () => {
+  const p = normalizeWakePackage({ system: SYSTEM, history: [{ role: 'user', text: '我先去洗澡' }, { role: 'assistant', text: '去吧' }] })
+  const m = buildWakeMessages({ pkg: p, state: { lastChatAt: at(21) }, now: at(22, 30) })
+  assert.ok(m.at(-1).content.includes('她最后一条消息是 12月8日 周二 21:00（1.5 小时前），她说的是：「我先去洗澡」'))
+  assert.ok(!m[1].content.includes('〔'), '没有时间就不加日期标记')
+})
+
 test('旧版 App（只有摘要）也走新排布：摘要进本轮背景，不再是任务指令', () => {
   const m = buildWakeMessages({ pkg: null, state: { roleName: '伯恩', personaSummary: '你是伯恩。', recentSummary: '她：好累\n他：抱抱', lastChatAt: at(10) }, thought: '担心', now: at(15) })
   assert.equal(m[0].content, '你是伯恩。\n\n' + WAKE_RULE)
