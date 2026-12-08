@@ -1,3 +1,5 @@
+import { normalizeWakePackage } from './wake-prompt.mjs'
+
 export const THOUGHT_KEYS = ['想念', '分享欲', '担心', '好奇']
 export const DEFAULT_THOUGHTS = Object.freeze({ 想念: 0, 分享欲: 0, 担心: 0, 好奇: 0 })
 export const THOUGHT_THRESHOLD = 0.65
@@ -41,6 +43,11 @@ export function normalizeState(input = {}, now = Date.now()) {
     lastTickAt: Number(input.lastTickAt || now),
     lastDecisionAt: Number(input.lastDecisionAt || 0),
     lastSentAt: Number(input.lastSentAt || 0),
+    lastSentText: String(input.lastSentText || '').slice(0, 600),
+    lastUserAt: Number(input.lastUserAt || 0),
+    lastDecisionReason: String(input.lastDecisionReason || '').slice(0, 60),
+    // 2026-12-08：App 同步的 wake 包（和正常聊天同一份 system + 带时间的近期原文 + 召回记忆）
+    wake: normalizeWakePackage(input.wake),
     dailyDay: input.dailyDay || day,
     dailySent: input.dailyDay === day ? Math.max(0, Math.floor(Number(input.dailySent) || 0)) : 0,
     thoughts,
@@ -90,6 +97,7 @@ export function applyDecision(state, decision, now = Date.now()) {
   next.lastDecisionAt = now
   if (decision?.send && decision.text) {
     next.lastSentAt = now
+    next.lastSentText = String(decision.text).trim().slice(0, 600)
     next.dailySent += 1
     next.thoughts[decision.thought || pickThought(next)] = 0.12
     next.inbox.push({ id: crypto.randomUUID(), roleId: next.roleId, text: String(decision.text).trim().slice(0, 600), thought: decision.thought || pickThought(next), ts: now })
@@ -98,6 +106,7 @@ export function applyDecision(state, decision, now = Date.now()) {
   return next
 }
 
+// 旧版解析（只认「不发」），保留给旧测试；唤醒回合现在用 wake-prompt.mjs 的 parseWakeOutput。
 export function parseDecision(raw, thought) {
   const text = String(raw || '').trim()
   if (!text || /^不发[。！!、,.，]?$/u.test(text) || /^NO_SEND$/i.test(text)) return { send: false, thought }
