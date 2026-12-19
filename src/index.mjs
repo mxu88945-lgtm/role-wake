@@ -13,7 +13,7 @@ import { buildWakeMessages, parseWakeOutput } from './wake-prompt.mjs'
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 const MAX_ROLES = 100
 const PUSH_BASE = 'https://push.zhouweiweihome.top'
-const BUILD = '2026-12-19-single-writer'
+const BUILD = '2026-12-19-allowlist-device-cap'
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS })
@@ -33,9 +33,23 @@ async function loadState(env, roleId, now = Date.now()) {
 async function saveState(env, state) {
   await env.WAKE_STATE.put(key(state.roleId), JSON.stringify(state))
 }
-async function loadRoleIds(env) { return ((await env.WAKE_STATE.get('roles:index', 'json')) || []).filter(id => id && !isLongStoryRoleId(id)) }
-async function registerRole(env, roleId) {
-  const ids = await loadRoleIds(env)
+// 2026-12-19：只有白名单里的角色能主动发消息（她嫌主动消息太多）：顾祁砚 + 惟境人格窗口里的一个谢聿衡。
+// 优先 env.WAKE_ALLOW（逗号分隔），其次 KV 'wake:allow'（JSON 数组），都没有就用下面的默认名单。
+// 不在名单里的角色：/sync 照收但什么都不存、不登记；/inbox 返回空；cron 不跑。Bark 叫醒和角色无关，不受影响。
+export const DEFAULT_WAKE_ALLOW = Object.freeze(['ms4rdjgk3e69j', 'pw|persona-bad1f956-124b-4c98-abf1-51f3a6222cde|persona-bad1f956-124b-4c98-abf1-51f3a6222cde-w1'])
+export async function loadAllow(env) {
+  if (env.WAKE_ALLOW) return String(env.WAKE_ALLOW).split(',').map(x => x.trim()).filter(Boolean)
+  const kv = await env.WAKE_STATE.get('wake:allow', 'json')
+  return Array.isArray(kv) && kv.length ? kv.map(String) : [...DEFAULT_WAKE_ALLOW]
+}
+async function loadRoleIds(env, allow) {
+  const allowed = allow || await loadAllow(env)
+  return ((await env.WAKE_STATE.get('roles:index', 'json')) || []).filter(id => id && !isLongStoryRoleId(id) && allowed.includes(id))
+}
+async function registerRole(env, roleId, allow) {
+  const allowed = allow || await loadAllow(env)
+  if (!allowed.includes(roleId)) return
+  const ids = await loadRoleIds(env, allowed)
   if (!ids.includes(roleId)) await env.WAKE_STATE.put('roles:index', JSON.stringify([...ids, roleId].slice(-MAX_ROLES)))
 }
 async function unregisterRole(env, roleId) {
@@ -96,17 +110,37 @@ async function schedulePush(state, message, now) {
   } catch { return false }
 }
 
-async function runRole(env, roleId, now = Date.now()) {
+// ---- 每台设备 3 小时最多 1 条主动消息（所有角色合计；叠加在每角色 3 小时间隔、每天 4 条之上）----
+// 目标设备 = state.pushDevice（gqy-push /schedule 的 device）。KV 'wake:devices' = { <device 哈希>: 上次主动发出时间 }，
+// 只在真的发出一条时写一次；cron 每轮读一次，各角色顺序跑共用这份。没有 device 的角色归到同一个 'none' 桶。
+export const DEVICE_GAP_MS = 3 * 60 * 60 * 1000
+export async function deviceBucket(device) {
+  const d = String(device || '').trim()
+  if (!d) return 'none'
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(d))
+  return [...new Uint8Array(digest)].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('')
+}
+async function loadDevices(env) { return (await env.WAKE_STATE.get('wake:devices', 'json')) || {} }
+
+async function runRole(env, roleId, now = Date.now(), devices) {
   const advanced = advanceThoughts(await loadState(env, roleId, now), now)
   const gate = canAttemptWake(advanced, now)
   // 2026-12-19：闸门没过就不写 KV（心思按 lastTickAt 线性上涨，下次读出来重算结果一样）。
   if (!gate.ok) return { roleId, sent: false, reason: gate.reason }
+  const deviceMap = devices || await loadDevices(env)
+  const bucket = await deviceBucket(advanced.pushDevice)
+  if (deviceMap[bucket] && now - deviceMap[bucket] < DEVICE_GAP_MS) return { roleId, sent: false, reason: 'device-gap' }
   const decision = await askModel(env, advanced, gate.thought, now)
   const next = applyDecision(advanced, decision, now)
   next.lastDecisionReason = decision.reason || (decision.send ? 'sent' : 'model-no-send')
   await saveState(env, next)
   const message = next.inbox[next.inbox.length - 1]
-  if (decision.send && message) await schedulePush(next, message, now)
+  if (decision.send && message) {
+    deviceMap[bucket] = now
+    for (const k of Object.keys(deviceMap)) if (now - deviceMap[k] > 86400000) delete deviceMap[k]
+    await env.WAKE_STATE.put('wake:devices', JSON.stringify(deviceMap))
+    await schedulePush(next, message, now)
+  }
   return { roleId, sent: Boolean(decision.send), reason: decision.reason || (decision.send ? 'sent' : 'model-no-send') }
 }
 
@@ -174,7 +208,14 @@ const worker = {
     const minute = new Date(event?.scheduledTime || now).getUTCMinutes()
     if (minute % 30 !== 0) return
     const ids = await loadRoleIds(env)
-    ctx.waitUntil(Promise.all(ids.map(roleId => runRole(env, roleId, now).catch(() => ({ roleId, sent: false, reason: 'worker-error' })))))
+    if (!ids.length) return
+    // 顺序跑、共用一份设备表：同一台手机这一轮最多一条。
+    ctx.waitUntil((async () => {
+      const devices = await loadDevices(env)
+      const results = []
+      for (const roleId of ids) results.push(await runRole(env, roleId, now, devices).catch(() => ({ roleId, sent: false, reason: 'worker-error' })))
+      return results
+    })())
   },
   async fetch(request, env) {
     const cors = corsHeaders(request)
@@ -207,6 +248,8 @@ const worker = {
       const roleId = String(body?.roleId || '').trim().slice(0, 120)
       if (!roleId) return json({ ok: false, error: '缺少 roleId' }, 400)
       if (isLongStoryRoleId(roleId)) return json({ ok: true, skipped: 'long-story-no-wake' })
+      const allow = await loadAllow(env)
+      if (!allow.includes(roleId)) return json({ ok: true, skipped: 'wake-not-allowed', state: publicState(normalizeState({ roleId, roleName: body.roleName }, now), now) })
       const raw = await env.WAKE_STATE.get(key(roleId), 'json')
       const current = normalizeState(raw || { roleId }, now)
       const incoming = { roleId, roleName: body.roleName || current.roleName, personaSummary: body.personaSummary || current.personaSummary, recentSummary: body.recentSummary || current.recentSummary, pushDevice: body.pushDevice || current.pushDevice, pushUrl: body.pushUrl || current.pushUrl, wake: body.wake || current.wake, lastUserAt: Number(body.lastUserAt) || current.lastUserAt }
@@ -214,9 +257,9 @@ const worker = {
       const probe = normalizeState({ ...current, ...incoming }, now)
       // 2026-12-19：App 切后台/关页面都会 sync；没有新聊天、内容也没变就不写 KV。
       const unchanged = raw && lastChatAt <= current.lastChatAt && ['roleName', 'personaSummary', 'recentSummary', 'pushDevice', 'pushUrl', 'lastUserAt'].every(k => probe[k] === current[k]) && sameWake(probe.wake, current.wake)
-      if (unchanged) { await registerRole(env, roleId); return json({ ok: true, unchanged: true, state: publicState(current, now) }) }
+      if (unchanged) { await registerRole(env, roleId, allow); return json({ ok: true, unchanged: true, state: publicState(current, now) }) }
       const next = recordChat({ ...current, ...incoming }, lastChatAt, now)
-      await saveState(env, next); await registerRole(env, roleId)
+      await saveState(env, next); await registerRole(env, roleId, allow)
       return json({ ok: true, state: publicState(next, now) })
     }
     if (url.pathname === '/unregister' && request.method === 'POST') {
@@ -259,6 +302,7 @@ const worker = {
       const roleId = String(url.searchParams.get('roleId') || '').trim()
       if (!roleId) return json({ ok: false, error: '缺少 roleId' }, 400)
       if (isLongStoryRoleId(roleId)) return json({ ok: true, messages: [] })
+      if (!(await loadAllow(env)).includes(roleId)) return json({ ok: true, messages: [] })
       const raw = await env.WAKE_STATE.get(key(roleId), 'json')
       // 2026-12-19：收件箱空就不写（以前每次打开 App 都写一次，还会给没登记的 id 建空状态）。
       if (!raw || !Array.isArray(raw.inbox) || !raw.inbox.length) return json({ ok: true, messages: [] })
@@ -287,5 +331,5 @@ function publicState(state, now) {
   return { roleId: state.roleId, roleName: state.roleName, thoughts: state.thoughts, lastChatAt: state.lastChatAt, dailyDay: beijingDay(now), dailySent: state.dailySent, lastSentAt: state.lastSentAt, inboxCount: state.inbox.length, wakePackage: state.wake ? { history: state.wake.history.length, systemChars: state.wake.system.length, memoryChars: state.wake.memory.length, syncedAt: state.wake.syncedAt } : null, lastDecision: state.lastDecisionReason || '' }
 }
 
-export { runRole, runBarkJobs, cleanBarkJob }
+export { runRole, runBarkJobs, cleanBarkJob, loadRoleIds }
 export default worker

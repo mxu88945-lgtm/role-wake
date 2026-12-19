@@ -10,7 +10,7 @@ class CountingKV {
   async delete(key) { this.deletes++; this.values.delete(key) }
 }
 const at = (hour, minute = 0, day = '2026-12-19') => Date.parse(`${day}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00+08:00`)
-const env = kv => ({ WAKE_STATE: kv, WAKE_KEY: 'k', LLM_BASE: 'https://llm.example', LLM_MODEL: 'm', LLM_KEY: 'x' })
+const env = kv => ({ WAKE_STATE: kv, WAKE_KEY: 'k', WAKE_ALLOW: 'q,pw|a|b', LLM_BASE: 'https://llm.example', LLM_MODEL: 'm', LLM_KEY: 'x' })
 const req = (path, method = 'GET', body) => new Request('https://wake.example' + path, { method, headers: { authorization: 'Bearer k', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
 const ctx = () => { const p = []; return { waitUntil: x => p.push(x), done: () => Promise.all(p) } }
 
