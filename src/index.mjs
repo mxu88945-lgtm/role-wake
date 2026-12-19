@@ -13,6 +13,7 @@ import { buildWakeMessages, parseWakeOutput } from './wake-prompt.mjs'
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 const MAX_ROLES = 100
 const PUSH_BASE = 'https://push.zhouweiweihome.top'
+const BUILD = '2026-12-19-single-writer'
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS })
@@ -32,10 +33,30 @@ async function loadState(env, roleId, now = Date.now()) {
 async function saveState(env, state) {
   await env.WAKE_STATE.put(key(state.roleId), JSON.stringify(state))
 }
-async function loadRoleIds(env) { return (await env.WAKE_STATE.get('roles:index', 'json')) || [] }
+async function loadRoleIds(env) { return ((await env.WAKE_STATE.get('roles:index', 'json')) || []).filter(id => id && !isLongStoryRoleId(id)) }
 async function registerRole(env, roleId) {
   const ids = await loadRoleIds(env)
   if (!ids.includes(roleId)) await env.WAKE_STATE.put('roles:index', JSON.stringify([...ids, roleId].slice(-MAX_ROLES)))
+}
+async function unregisterRole(env, roleId) {
+  const raw = (await env.WAKE_STATE.get('roles:index', 'json')) || []
+  const ids = raw.filter(id => id && id !== roleId)
+  if (ids.length !== raw.length) await env.WAKE_STATE.put('roles:index', JSON.stringify(ids))
+  const existed = (await env.WAKE_STATE.get(key(roleId))) != null
+  if (existed) await env.WAKE_STATE.delete(key(roleId))
+  return { removedFromIndex: raw.length - ids.length, deletedState: existed }
+}
+
+// 2026-12-19：惟境长剧情不再唤醒（她说「长剧情的唤醒就不用了」）。长剧情用角色 id 本身（裸 UUID）做 roleId；
+// 人格窗口是 pw|persona-…|…，顾祁砚是 base36 短 id，伯恩是 burne-main。裸 UUID 一律不登记、不唤醒、不写 KV。
+const LONG_STORY_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export function isLongStoryRoleId(roleId) { return LONG_STORY_ID.test(String(roleId || '').trim()) }
+
+function sameWake(a, b) {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  const strip = ({ syncedAt, ...rest }) => rest
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b))
 }
 
 export async function askModel(env, state, thought, now) {
@@ -78,7 +99,8 @@ async function schedulePush(state, message, now) {
 async function runRole(env, roleId, now = Date.now()) {
   const advanced = advanceThoughts(await loadState(env, roleId, now), now)
   const gate = canAttemptWake(advanced, now)
-  if (!gate.ok) { await saveState(env, advanced); return { roleId, sent: false, reason: gate.reason } }
+  // 2026-12-19：闸门没过就不写 KV（心思按 lastTickAt 线性上涨，下次读出来重算结果一样）。
+  if (!gate.ok) return { roleId, sent: false, reason: gate.reason }
   const decision = await askModel(env, advanced, gate.thought, now)
   const next = applyDecision(advanced, decision, now)
   next.lastDecisionReason = decision.reason || (decision.send ? 'sent' : 'model-no-send')
@@ -86,6 +108,55 @@ async function runRole(env, roleId, now = Date.now()) {
   const message = next.inbox[next.inbox.length - 1]
   if (decision.send && message) await schedulePush(next, message, now)
   return { roleId, sent: Boolean(decision.send), reason: decision.reason || (decision.send ? 'sent' : 'model-no-send') }
+}
+
+// ---- Bark 强提醒（穿透静音的叫醒）----
+// 任务存 KV 'bark:jobs'：[{ id, at, title, body, barkKey, left, every, fired }]
+const BARK_API = 'https://api.day.app/push'
+const BARK_MAX_JOBS = 50
+async function loadBarkJobs(env) { return (await env.WAKE_STATE.get('bark:jobs', 'json')) || [] }
+async function saveBarkJobs(env, jobs) { await env.WAKE_STATE.put('bark:jobs', JSON.stringify(jobs.slice(-BARK_MAX_JOBS))) }
+async function sendBark(job) {
+  try {
+    const response = await fetch(BARK_API, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ device_key: job.barkKey, title: job.title || '叫醒', body: job.body || '该起床啦', level: 'critical', volume: 10, call: '1', group: job.group || 'wake', url: job.url || undefined }),
+    })
+    return response.ok
+  } catch { return false }
+}
+async function runBarkJobs(env, now = Date.now()) {
+  const jobs = await loadBarkJobs(env)
+  if (!jobs.length) return 0
+  if (!jobs.some(job => job.at <= now)) return 0
+  let sent = 0
+  const keep = []
+  for (const job of jobs) {
+    if (job.at > now) { keep.push(job); continue }
+    if (await sendBark(job)) sent++
+    const left = Math.max(0, (job.left || 1) - 1)
+    if (left > 0) keep.push({ ...job, at: now + Math.max(1, job.every || 3) * 60000 - 5000, left, fired: true })
+  }
+  await saveBarkJobs(env, keep)
+  return sent
+}
+function cleanBarkJob(body, now) {
+  const barkKey = String(body?.barkKey || '').trim()
+  const at = Number(body?.at)
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(barkKey)) return { error: '缺少或无效的 barkKey' }
+  if (!Number.isFinite(at) || at < now - 60000 || at > now + 8 * 86400000) return { error: 'at 时间不对（最多 8 天内）' }
+  return { job: {
+    id: String(body?.id || ('w' + now)).slice(0, 80),
+    at, barkKey,
+    title: String(body?.title || '叫醒').slice(0, 80),
+    body: String(body?.body || '该起床啦').slice(0, 300),
+    group: String(body?.group || 'wake').slice(0, 40),
+    url: String(body?.url || '').slice(0, 300),
+    left: Math.min(10, Math.max(1, Number(body?.repeat) || 5)),
+    every: Math.min(15, Math.max(1, Number(body?.every) || 3)),
+    fired: false,
+  } }
 }
 
 const ALLOWED_ORIGINS = ['https://mxu88945-lgtm.github.io']
@@ -96,8 +167,12 @@ function corsHeaders(request) {
 }
 
 const worker = {
-  async scheduled(_event, env, ctx) {
+  async scheduled(event, env, ctx) {
     const now = Date.now()
+    ctx.waitUntil(runBarkJobs(env, now).catch(() => 0))
+    // cron 每分钟一次（为了叫醒准时）；小心思仍然只在整点和半点跑
+    const minute = new Date(event?.scheduledTime || now).getUTCMinutes()
+    if (minute % 30 !== 0) return
     const ids = await loadRoleIds(env)
     ctx.waitUntil(Promise.all(ids.map(roleId => runRole(env, roleId, now).catch(() => ({ roleId, sent: false, reason: 'worker-error' })))))
   },
@@ -122,6 +197,7 @@ const worker = {
       await env.WAKE_STATE.put('config:llm-key', value)
       return json({ ok: true, length: value.length })
     }
+    if (url0.pathname === '/health' && request.method === 'GET') return json({ ok: true, service: 'role-wake', build: BUILD })
     if (!authorized(request, env)) return json({ ok: false, error: '未授权' }, 401)
     const url = new URL(request.url)
     const now = Date.now()
@@ -130,15 +206,63 @@ const worker = {
       try { body = await request.json() } catch { return json({ ok: false, error: '请求体不是有效 JSON' }, 400) }
       const roleId = String(body?.roleId || '').trim().slice(0, 120)
       if (!roleId) return json({ ok: false, error: '缺少 roleId' }, 400)
-      const current = await loadState(env, roleId, now)
-      const next = recordChat({ ...current, roleId, roleName: body.roleName || current.roleName, personaSummary: body.personaSummary || current.personaSummary, recentSummary: body.recentSummary || current.recentSummary, pushDevice: body.pushDevice || current.pushDevice, pushUrl: body.pushUrl || current.pushUrl, wake: body.wake || current.wake, lastUserAt: Number(body.lastUserAt) || current.lastUserAt }, body.lastChatAt || now, now)
+      if (isLongStoryRoleId(roleId)) return json({ ok: true, skipped: 'long-story-no-wake' })
+      const raw = await env.WAKE_STATE.get(key(roleId), 'json')
+      const current = normalizeState(raw || { roleId }, now)
+      const incoming = { roleId, roleName: body.roleName || current.roleName, personaSummary: body.personaSummary || current.personaSummary, recentSummary: body.recentSummary || current.recentSummary, pushDevice: body.pushDevice || current.pushDevice, pushUrl: body.pushUrl || current.pushUrl, wake: body.wake || current.wake, lastUserAt: Number(body.lastUserAt) || current.lastUserAt }
+      const lastChatAt = Number(body.lastChatAt) || now
+      const probe = normalizeState({ ...current, ...incoming }, now)
+      // 2026-12-19：App 切后台/关页面都会 sync；没有新聊天、内容也没变就不写 KV。
+      const unchanged = raw && lastChatAt <= current.lastChatAt && ['roleName', 'personaSummary', 'recentSummary', 'pushDevice', 'pushUrl', 'lastUserAt'].every(k => probe[k] === current[k]) && sameWake(probe.wake, current.wake)
+      if (unchanged) { await registerRole(env, roleId); return json({ ok: true, unchanged: true, state: publicState(current, now) }) }
+      const next = recordChat({ ...current, ...incoming }, lastChatAt, now)
       await saveState(env, next); await registerRole(env, roleId)
       return json({ ok: true, state: publicState(next, now) })
+    }
+    if (url.pathname === '/unregister' && request.method === 'POST') {
+      let body = {}
+      try { body = await request.json() } catch { return json({ ok: false, error: '请求体不是有效 JSON' }, 400) }
+      const roleId = String(body?.roleId || '').trim().slice(0, 120)
+      if (!roleId) return json({ ok: false, error: '缺少 roleId' }, 400)
+      return json({ ok: true, roleId, ...(await unregisterRole(env, roleId)) })
+    }
+    if (url.pathname === '/bark/schedule' && request.method === 'POST') {
+      let body
+      try { body = await request.json() } catch { return json({ ok: false, error: '请求体不是有效 JSON' }, 400) }
+      const { job, error } = cleanBarkJob(body, now)
+      if (error) return json({ ok: false, error }, 400)
+      const jobs = (await loadBarkJobs(env)).filter(j => j.id !== job.id)
+      jobs.push(job); await saveBarkJobs(env, jobs)
+      return json({ ok: true, id: job.id, at: job.at, repeat: job.left, every: job.every })
+    }
+    if (url.pathname === '/bark/test' && request.method === 'POST') {
+      let body
+      try { body = await request.json() } catch { return json({ ok: false, error: '请求体不是有效 JSON' }, 400) }
+      const { job, error } = cleanBarkJob({ ...body, at: now }, now)
+      if (error) return json({ ok: false, error }, 400)
+      return json({ ok: await sendBark(job) })
+    }
+    if (url.pathname === '/bark/cancel' && request.method === 'POST') {
+      let body = {}
+      try { body = await request.json() } catch {}
+      const jobs = await loadBarkJobs(env)
+      // id 指定就删那一个；onlyFired=true 时只停已经响过、正在重复的（她回消息=醒了）
+      const keep = jobs.filter(j => body?.id ? j.id !== body.id : (body?.onlyFired ? !j.fired : false))
+      await saveBarkJobs(env, keep)
+      return json({ ok: true, removed: jobs.length - keep.length })
+    }
+    if (url.pathname === '/bark/list' && request.method === 'GET') {
+      const jobs = await loadBarkJobs(env)
+      return json({ ok: true, jobs: jobs.map(j => ({ id: j.id, at: j.at, title: j.title, body: j.body, left: j.left, every: j.every, fired: j.fired })) })
     }
     if (url.pathname === '/inbox' && request.method === 'GET') {
       const roleId = String(url.searchParams.get('roleId') || '').trim()
       if (!roleId) return json({ ok: false, error: '缺少 roleId' }, 400)
-      const state = await loadState(env, roleId, now)
+      if (isLongStoryRoleId(roleId)) return json({ ok: true, messages: [] })
+      const raw = await env.WAKE_STATE.get(key(roleId), 'json')
+      // 2026-12-19：收件箱空就不写（以前每次打开 App 都写一次，还会给没登记的 id 建空状态）。
+      if (!raw || !Array.isArray(raw.inbox) || !raw.inbox.length) return json({ ok: true, messages: [] })
+      const state = normalizeState(raw, now)
       const messages = state.inbox.slice()
       state.inbox = []
       await saveState(env, state)
@@ -163,5 +287,5 @@ function publicState(state, now) {
   return { roleId: state.roleId, roleName: state.roleName, thoughts: state.thoughts, lastChatAt: state.lastChatAt, dailyDay: beijingDay(now), dailySent: state.dailySent, lastSentAt: state.lastSentAt, inboxCount: state.inbox.length, wakePackage: state.wake ? { history: state.wake.history.length, systemChars: state.wake.system.length, memoryChars: state.wake.memory.length, syncedAt: state.wake.syncedAt } : null, lastDecision: state.lastDecisionReason || '' }
 }
 
-export { runRole }
+export { runRole, runBarkJobs, cleanBarkJob }
 export default worker

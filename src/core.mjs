@@ -9,6 +9,8 @@ export const QUIET_END_MINUTE = 8 * 60
 export const MIN_GAP_MS = 3 * 60 * 60 * 1000
 export const RECENT_CHAT_GUARD_MS = 30 * 60 * 1000
 export const MAX_DAILY_MESSAGES = 4
+// 2026-12-19：模型回 [不发] / 出错后，隔 90 分钟再问，免得每 30 分钟就烧一次 token。
+export const NO_SEND_COOLDOWN_MS = 90 * 60 * 1000
 
 const clamp = (value, min = 0, max = 1) => Math.min(max, Math.max(min, Number.isFinite(Number(value)) ? Number(value) : min))
 
@@ -48,7 +50,8 @@ export function normalizeState(input = {}, now = Date.now()) {
     lastDecisionReason: String(input.lastDecisionReason || '').slice(0, 60),
     // 2026-12-08：App 同步的 wake 包（和正常聊天同一份 system + 带时间的近期原文 + 召回记忆）
     wake: normalizeWakePackage(input.wake),
-    dailyDay: input.dailyDay || day,
+    // 2026-12-19：dailyDay 一直停在第一次的日期，dailySent 每次都被清零，「每天最多 4 条」从没生效。现在按今天写回。
+    dailyDay: day,
     dailySent: input.dailyDay === day ? Math.max(0, Math.floor(Number(input.dailySent) || 0)) : 0,
     thoughts,
     inbox: Array.isArray(input.inbox) ? input.inbox.slice(-12) : [],
@@ -87,6 +90,7 @@ export function canAttemptWake(state, now = Date.now()) {
   if (current.lastChatAt && now - current.lastChatAt < RECENT_CHAT_GUARD_MS) return { ok: false, reason: 'recent-chat' }
   if (current.lastSentAt && now - current.lastSentAt < MIN_GAP_MS) return { ok: false, reason: 'message-gap' }
   if (current.dailySent >= MAX_DAILY_MESSAGES) return { ok: false, reason: 'daily-limit' }
+  if (current.lastDecisionAt && current.lastDecisionAt > current.lastSentAt && now - current.lastDecisionAt < NO_SEND_COOLDOWN_MS) return { ok: false, reason: 'no-send-cooldown' }
   const thought = pickThought(current)
   if (current.thoughts[thought] < THOUGHT_THRESHOLD) return { ok: false, reason: 'below-threshold', thought }
   return { ok: true, thought, score: current.thoughts[thought] }

@@ -6,7 +6,15 @@
 
 ## 当前状态
 
-代码已经写好并通过本地单测，但**尚未部署**。本仓库不包含任何账号、模型密钥、KV ID 或 VAPID 私钥。
+已部署到 wake.zhouweiweihome.top（2026-12-19 起这个仓库 = 线上版本）。本仓库不包含任何模型密钥或 VAPID 私钥。
+
+2026-12-19 起：
+- **它是唯一写主动消息的地方。** gqy-push 自己的 AI 主动消息（「她已经大约N小时没打开聊天了…」）已在服务端关掉，gqy-push 只负责把这里的消息推到手机（`/schedule`）和普通提醒。
+- 合入了此前只在线上的 Bark 叫醒（`/bark/schedule|test|cancel|list`，KV `bark:jobs`），所以 Cron 是每分钟 `* * * * *`；小心思仍只在整点/半点跑。
+- 省 KV 写：闸门没过不写；收件箱空的 `/inbox` 不写；`/sync` 没有新聊天且内容没变不写；每分钟 Cron 只有到点的叫醒任务才写。
+- 每天最多 4 条真正生效（以前 dailyDay 不更新）。模型回 [不发] 后 90 分钟内不再问模型。
+- 惟境长剧情（roleId 为裸 UUID）不再唤醒：`/sync` 忽略、`/inbox` 返回空、Cron 跳过。
+- `POST /unregister {roleId}`：移出 roles:index 并删除状态。`GET /health` 不需要密钥。
 
 ## 部署前准备
 
@@ -34,7 +42,7 @@
    npx wrangler deploy
    ```
 
-   `wrangler.toml` 已配置每 30 分钟一次的 Cron：`*/30 * * * *`。
+   `wrangler.toml` 的 Cron 是每分钟 `* * * * *`（叫醒要准时）；小心思只在整点/半点跑。
 
 ## 接口
 

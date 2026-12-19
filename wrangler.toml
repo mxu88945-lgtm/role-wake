@@ -10,7 +10,7 @@ LLM_BASE = "https://api.passionapi.com/v1"
 LLM_MODEL = "gpt-6.2-sol"
 
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["* * * * *"]
 
 [[kv_namespaces]]
 binding = "WAKE_STATE"
